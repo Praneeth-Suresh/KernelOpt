@@ -1,288 +1,174 @@
-# KernelOpt: Gold-Standard Kernel Engineering Learning & Optimization Library
+# KernelOpt
 
-**Transform GPU kernel engineering from art to science.**
+KernelOpt is a small, reproducible **GPU inference regression checker for PyTorch
+teams**. It is for an ML infrastructure engineer changing a kernel, PyTorch
+version, or compiler setting who needs to know whether latency regressed on the
+same NVIDIA GPU and software stack.
 
-KernelOpt is a comprehensive, research-grounded library of GPU kernel examples, optimization recipes, autotuning pipelines, and reproducible benchmarks that together teach kernel engineering and deliver practical, measurable performance improvements.
+The checker runs representative inputs through a PyTorch reference and the
+KernelOpt implementation, validates the outputs, measures synchronized
+steady-state latency, records environment metadata, and compares the result with
+a saved baseline. A correctness failure or a latency increase above the
+configured threshold returns a nonzero exit status for CI.
 
-Every kernel in KernelOpt prioritizes **correctness first**, provides **step-by-step optimization narratives**, includes **rigorous profiling evidence**, and is grounded in **canonical GPU optimization theory** (roofline model, memory hierarchy, warp-level programming, occupancy analysis, etc.).
+## Quick start
 
----
+Install the package and development dependencies:
 
-## Quick Start
-
-**No GPU?** CPU reference tests work everywhere:
 ```bash
 python -m venv .venv
 .venv/bin/pip install -e '.[dev]'
-.venv/bin/python -m pytest
 ```
 
-**With CUDA?** Build and benchmark a kernel:
+Run the CPU-verifiable workflow (useful for checking the harness and comparison
+logic):
+
 ```bash
-cd basics/vector_add
-bash reproduce.sh        # Build, run, profile, and benchmark
-cat benchmark.json       # View results
+.venv/bin/python -m kernelopt.regression baseline \
+  --device cpu --warmup 5 --repeats 20 --output baseline.json
+.venv/bin/python -m kernelopt.regression compare \
+  --device cpu --baseline baseline.json --warmup 5 --repeats 20 \
+  --threshold-percent 5 --output current.json
 ```
 
----
+For an NVIDIA runner, install the CUDA-compatible PyTorch build and optional
+Triton dependency (`pip install -e '.[dev,gpu]'`), then replace `--device cpu`
+with `--device cuda`. The compare command writes the new run to `current.json`
+and its comparison to `current.comparison.json`.
 
-## Organization
+## Supported regression scope
 
-### 📚 [Foundations](./basics/) — Minimal Working Kernels
-Eight essential computations: vector add, dot product, matrix-vector multiply, GEMM, 1D/2D convolution, reduction, prefix-sum (scan).
+The initial suite intentionally contains two representative transformer
+inference operations:
 
-Each kernel includes:
-- **Naive + optimized implementations** (CUDA, PyTorch reference, Triton where applicable)
-- **Pedagogical README** with intuition, GPU mapping, step-by-step optimization, pitfalls, debugging guide
-- **Correctness tests** with multiple shapes and dtypes
-- **Micro-benchmark harness** producing JSON output with environment metadata
-- **Profiling setup** (Nsight Compute scripts, metric extraction)
+| Case | Input shape | Why it is representative |
+| --- | --- | --- |
+| RMSNorm | `[128, 1024]` | Batch of hidden-state rows and an affine weight |
+| Rotary embedding | `[2, 512, 16, 64]` | Batch, sequence, attention heads, and head dimension |
 
-**Start here:** [`basics/vector_add`](./basics/vector_add/)
+These are fixed, documented smoke shapes rather than a claim to cover every
+model. The implementations are `kernelopt.kernels.rms_norm.rms_norm` and
+`kernelopt.kernels.rope.rotary_embedding`; on CUDA they use Triton, while CPU
+uses the PyTorch reference fallback. Other kernels in the catalogue are
+implemented and tested, but are not yet part of this regression contract.
 
-### 🔧 [Optimization Recipes](./recipes/) — Reusable Techniques
-Modular guides to 8+ core optimization techniques:
+Each run uses a deterministic seed, warmup iterations, synchronized timing,
+repeated samples, and mean/median/p95/min/max latency. Correctness compares the
+implementation with the PyTorch reference using dtype-aware tolerances. A
+baseline and current run must have the same device identity, CUDA/driver/Torch/
+Python metadata, cases, shapes, and dtypes. Git revision is recorded as
+evidence but is deliberately not a compatibility key because the code revision
+is what the experiment is changing.
 
-- **Memory**: Coalescing, shared memory tiling, avoiding bank conflicts, alignment, prefetching
-- **Compute**: Loop unrolling, instruction-level parallelism, FMA usage, mixed precision, vectorization
-- **Parallelism**: Thread/block/grid mapping, persistent threads, dynamic parallelism
-- **Warp-Level**: Shuffles, ballot, reductions, warp-synchronous programming
-- **Synchronization**: Efficient barriers, atomics, warp-aggregated atomics
-- **Occupancy & Registers**: Balancing occupancy, register pressure, shared memory
-- **Fusion & Splitting**: When to fuse kernels, when to split
-- **Streams & I/O**: Async memcopy, overlapping compute and memory, host-device orchestration
+## Baselines and CI
 
-Each recipe includes **multiple examples**, **trade-off analysis**, and **profiling comparison**.
+Save a baseline on the exact self-hosted GPU/software environment used by CI:
 
-### 🎯 [Case Studies](./case_studies/) — End-to-End Optimization Narratives
-Three detailed optimization journeys: GEMM, 2D Convolution, and Reduction/Scan.
-
-Each case study:
-- Takes you from **naive → optimized** in 5–7 steps
-- Explains **each bottleneck** using roofline analysis and profiler metrics
-- Provides **annotated code** and **before/after benchmarks**
-- Includes **3 exercises** (easy/medium/hard) for hands-on learning
-- Shows **when to use hand-optimized vs. cuBLAS/CUTLASS**
-
-**Start here:** [`case_studies/gemm`](./case_studies/gemm/)
-
-### 🔬 [Autotuning & Compiler Optimization](./autotune/) — Automatic Parameter Search
-Integrated autotuning for GEMM and convolution using TVM/AutoTVM or Kernel Tuner.
-
-Each autotuning module:
-- Defines a **parameterizable search space** (tile sizes, unroll factors, thread-block dims)
-- Runs a **search harness** (random, evolutionary, or guided)
-- Saves **best configuration** and validation results
-- Includes **cost model and profiling integration**
-- Produces **reproducible results** with environment metadata
-
-### 📊 [Profiling & Analysis](./profiling/) — Understanding Bottlenecks
-Reproducible profiling harnesses and automated analysis tools.
-
-- **Nsight Compute integration**: Collect occupancy, memory throughput, cache hit rates, SM utilization, instruction mix
-- **Metric extraction**: Parse profiler outputs and generate structured reports
-- **Roofline plots**: Automatic roofline-style analysis showing memory vs. compute boundedness
-- **Benchmark runner**: High-resolution timers, warmup/synchronization, JSON output with metadata
-
-### 📖 [Documentation & Learning](./docs/) — Theoretical Grounding
-Comprehensive guides for beginners and advanced practitioners.
-
-- **[GPU Kernel Engineering Primer](./docs/GPU_PRIMER.md)**: Execution model, memory hierarchy, roofline model, occupancy, profiling basics with diagrams and analogies
-- **[Literature & References](./docs/REFERENCES.md)**: 12 canonical topics (roofline, coalescing, warp programming, occupancy, autotuning, profiling, mixed precision, fusion, classic systems, GPU execution model, numerical stability, teaching resources) with 2–4 authoritative sources each
-- **[Debugging Guide](./docs/DEBUGGING.md)**: How to detect and fix common kernel issues (divergence, bank conflicts, occupancy problems, etc.)
-- **[Contributing Guidelines](./CONTRIBUTING.md)**: Submission checklist, code style, documentation standards, reproducibility requirements
-
----
-
-## Learning Path
-
-**Beginner (Week 1-2)**:
-1. Read [GPU Kernel Engineering Primer](./docs/GPU_PRIMER.md)
-2. Study [`basics/vector_add`](./basics/vector_add/) — understand coalescing and basic optimization
-3. Read the **Memory Coalescing** recipe
-4. Implement the vector_add exercises
-
-**Intermediate (Week 3-4)**:
-1. Study [`case_studies/gemm`](./case_studies/gemm/) — step through naive → optimized
-2. Read **Occupancy & Register Pressure** recipe
-3. Study GEMM's profiling evidence and do medium/hard exercises
-
-**Advanced (Week 5-6)**:
-1. Study autotuning in [`autotune/gemm`](./autotune/gemm/)
-2. Read warp primitives and fusion recipes
-3. Work through reduction/scan case study
-4. Contribute a new kernel or recipe
-
----
-
-## Scope & Completeness
-
-### ✅ Included (Phase 1–4)
-
-- **8 foundational kernels** with pedagogical documentation, tests, and profiling
-- **8+ optimization recipes** with examples and trade-off analysis
-- **3 end-to-end case studies** (GEMM, Conv2D, Reduction/Scan)
-- **Autotuning integration** for GEMM and convolution
-- **Profiling infrastructure** (Nsight Compute, metric extraction, analysis)
-- **Comprehensive literature summary** (12 topics, 2–4 references each)
-
-### 🔄 Future Phases
-
-- **Tensor core optimization** for mixed-precision GEMM
-- **Kernel fusion patterns** (MLP activation fusion, CNN+BN fusion)
-- **SYCL and HIP ports** of foundational kernels
-- **Performance portability** across NVIDIA, AMD, Intel GPUs
-- **Distributed autotuning** (multi-GPU search)
-- **Verified reference implementations** in Triton, JAX, PyTorch CUDA extensions
-
----
-
-## Core Principles
-
-1. **Correctness First**: Every result is numerically verified. Timings are meaningless if the result is wrong.
-2. **Reproducibility**: All benchmarks include environment metadata (GPU, driver, CUDA version, compiler flags). Random seeds are documented. Results are deterministic or distributions are reported.
-3. **Pedagogy**: Code comments explain the mapping from algorithm to GPU hardware. READMEs are tutorial-quality prose aimed at learners.
-4. **References**: All optimizations are grounded in canonical works (roofline model, Harris CUDA guides, autotuning papers, etc.). References are cited and linked.
-5. **Profiling Evidence**: Before/after metrics prove optimization claims. Bottleneck analysis using roofline and profiler metrics guides optimization priorities.
-
----
-
-## Contributing
-
-We welcome contributions! See [CONTRIBUTING.md](./CONTRIBUTING.md) for:
-- Submission types and checklists (kernels, recipes, case studies, autotuning, profiling)
-- Code style and documentation standards
-- Testing and benchmarking requirements
-- Pull request template
-
-**Every contribution must include:**
-- Correctness tests (numerical verification)
-- Benchmark harness with JSON output
-- Profiling evidence (before/after metrics)
-- Pedagogical documentation
-- Reproducibility script (`reproduce.sh`)
-
----
-
-## Existing Kernels & Optimizations
-
-KernelOpt builds on a solid foundation of existing optimized kernels:
-
-| Kernel | Status | Main Optimization |
-|--------|--------|-------------------|
-| `vector_add` | ✓ Reference | Coalesced access, memory bandwidth |
-| `row_softmax` | ✓ Reference | Online reduction, one block per row |
-| `rms_norm` | ✓ Reference | Fused reduction + normalization |
-| `fused_bias_gelu` | ✓ Reference | Elementwise fusion |
-| `cnn_depthwise` | ✓ Reference | Channel-last tiling, reuse |
-| `diffusion_timestep_embedding` | ✓ Reference | Fusion, launch overhead reduction |
-| `rotary_embedding` | ✓ Reference | Vectorization |
-
-These will be refactored and documented according to KernelOpt's pedagogical standards.
-
----
-
-## Project Layout
-
-```
-KernelOpt/
-├── basics/
-│   ├── vector_add/          # Foundational kernels
-│   ├── dot_product/
-│   ├── matvec/
-│   ├── gemm/
-│   ├── conv1d/
-│   ├── conv2d/
-│   ├── reduction/
-│   └── scan/
-├── recipes/
-│   ├── memory/              # Coalescing, shared memory, alignment
-│   ├── compute/             # Unrolling, ILP, FMA, mixed precision
-│   ├── parallelism/         # Thread/block mapping, persistent threads
-│   ├── warp/                # Shuffles, reductions, warp-sync
-│   ├── synchronization/     # Barriers, atomics
-│   ├── occupancy/           # Occupancy strategies, register pressure
-│   ├── fusion/              # Kernel fusion & splitting
-│   └── io/                  # Streams, async memcopy
-├── autotune/
-│   ├── gemm/                # GEMM autotuning
-│   └── conv2d/              # Conv2D autotuning
-├── case_studies/
-│   ├── gemm/                # GEMM: naive → best
-│   ├── conv2d/              # Conv2D: naive → best
-│   └── reduction_scan/      # Reduction/Scan: naive → best
-├── profiling/
-│   ├── nsight/              # Nsight Compute integration
-│   └── analysis/            # Profiler output parsing & reporting
-├── benchmarks/              # Shared benchmark utilities
-├── tests/
-│   ├── unit/                # Correctness tests
-│   └── regression/          # Regression test suite
-├── docs/
-│   ├── GPU_PRIMER.md        # Learning guide
-│   ├── REFERENCES.md        # Literature & references
-│   ├── DEBUGGING.md         # Debugging guide
-│   └── ...
-├── kernelopt/               # Python library (legacy, to be refactored)
-├── cuda/                    # Shared CUDA utilities (legacy)
-├── CONTRIBUTING.md          # Contributor guidelines
-└── README.md                # This file
+```bash
+python -m kernelopt.regression baseline \
+  --device cuda --warmup 25 --repeats 100 --output baseline.json
 ```
 
----
+Compare a candidate:
 
-## Method & Reproducibility
+```bash
+python -m kernelopt.regression compare \
+  --device cuda --baseline baseline.json --threshold-percent 5 \
+  --warmup 25 --repeats 100 --output candidate.json
+```
 
-1. **Specify reference operation** and numerical tolerance.
-2. **Check outputs** over awkward shapes, not only benchmark-friendly sizes.
-3. **Warm up and synchronize** before measuring steady-state latency.
-4. **Measure distribution**, not single timings (record mean, median, std, min, max).
-5. **Record environment**: GPU model, driver, CUDA version, compiler flags, git revision.
-6. **Save raw outputs**: JSON benchmark results and profiler captures.
+The command prints a human-readable summary and returns `0` only when every
+case is correct and no median latency increase exceeds the threshold. It returns
+`1` for a failed correctness or performance gate and `2` for an invalid or
+incompatible invocation.
 
----
+An adaptable self-hosted GPU workflow is in
+`.github/workflows/gpu-regression.example.yml`. It expects a baseline artifact
+or a checked-in baseline produced on the same runner class; it does not invent a
+baseline in CI.
 
-## Requirements
+## What is implemented vs planned
 
-- **CUDA**: 11.0+ (tested with 12.0+)
-- **GPU**: Any CUDA-capable NVIDIA GPU (A100, H100, V100, RTX 4090, etc.)
-- **Compiler**: GCC 7+, NVCC 11.0+
-- **Python**: 3.9+ (for benchmarking and autotuning)
-- **Optional**: PyTorch 1.13+, Triton 2.1+, Nsight Compute
+Implemented in this repository:
 
-CPU reference tests run everywhere. GPU tests require CUDA.
+* Python/Torch implementations and CPU reference fallbacks for the kernel
+  catalogue in `kernelopt/kernels/`.
+* Correctness tests in `tests/test_kernels.py`.
+* The RMSNorm/RoPE regression runner in `kernelopt/regression.py`.
+* JSON reports, human-readable output, environment compatibility checks, and
+  regression exit codes.
 
----
+The old roadmap and educational documents describe possible future work. The
+large `basics/`, recipes, autotuning, Nsight analysis, and end-to-end model
+benchmark trees described there are not a complete implemented product in this
+checkout. In particular, isolated kernel measurements are not evidence of a
+full-model latency improvement; KernelOpt does not currently measure a complete
+model.
+
+## Evidence and limitations
+
+Run the CPU test suite:
+
+```bash
+python -m pytest
+```
+
+GPU validation requires an NVIDIA GPU, a CUDA-enabled PyTorch installation, and
+Triton. CPU tests validate reference behavior, report generation, comparison
+logic, and failure handling, but cannot prove CUDA kernel performance. Results
+are sensitive to GPU clocks, load, driver, PyTorch, Triton, and compiler
+settings, which is why baselines must come from the same environment. The
+current suite reports operation latency only; it does not claim end-to-end
+model speedups, multi-GPU behavior, or performance portability to AMD/Intel.
+
+Validation performed for this workflow:
+
+```text
+/usr/bin/python3.12 -m pytest -q
+13 passed
+/usr/bin/python3.12 -m kernelopt.regression baseline --device cpu --warmup 1 --repeats 2 --output /tmp/kernelopt-baseline.json
+completed; RMSNorm and RoPE correctness PASS
+/usr/bin/python3.12 -m kernelopt.regression compare --device cpu --baseline /tmp/kernelopt-baseline.json --warmup 1 --repeats 2 --threshold-percent 5 --output /tmp/kernelopt-current.json
+exit 1; the intentionally fresh CPU run exceeded 5% for both cases
+```
+
+The installed Torch runtime reported `cuda_available=False`, so no GPU example
+was run and no GPU speedup is claimed. The CPU timing result above is only a
+harness smoke test; use a stable, same-hardware GPU baseline for performance
+decisions.
 
 ## License
 
 MIT. See [LICENSE](LICENSE).
+# KernelOpt
 
----
+Learn how to map simple tensor operations onto a GPU, starting with [vector addition](basics/vector_add/README.md). The worked example compares scalar and vectorized CUDA kernels, explains coalescing and tail handling, and includes reference tests and a benchmark driver.
 
-## Citation
+## Start with vector addition
 
-If KernelOpt helps your research or teaching, please cite:
+1. Read the [worked example](basics/vector_add/README.md) and the [short explanation of the memory mapping](docs/vector-add.md).
+2. On Python 3.10 or newer, run the reference checks. A GPU is not required:
 
-```bibtex
-@software{kernelopt2026,
-  title = {KernelOpt: Gold-Standard Kernel Engineering Learning \& Optimization Library},
-  author = {Contributors},
-  year = {2026},
-  url = {https://github.com/Praneeth-Suresh/KernelOpt}
-}
-```
+   ```bash
+   python -m venv .venv
+   source .venv/bin/activate
+   python -m pip install -e '.[dev]'
+   python -m pytest tests/
+   ```
 
----
+3. On a CUDA-capable NVIDIA GPU with the matching toolkit, NVCC and CMake, follow the [vector-add benchmarking and profiling instructions](basics/vector_add/README.md#measure-on-your-gpu). The CPU checks are correctness checks, not GPU timing results.
 
-## Acknowledgments
+## What is implemented
 
-KernelOpt is grounded in decades of GPU optimization research and practice:
-- Mark Harris's CUDA optimization guides and talks
-- Roofline model (Williams et al., 2009)
-- TVM/AutoTVM/Ansor papers and frameworks
-- CUTLASS and cuBLAS design principles
-- Academic resources (MIT, UC Berkeley, CMU)
-- Community tutorials and best practices
+| Area | Where to start |
+| --- | --- |
+| Worked CUDA example | [Vector addition](basics/vector_add/) includes the kernel, build files, reference tests and profiling driver. |
+| Python examples | [Kernel implementations](kernelopt/kernels/) include vector-add, row softmax, RMS norm, fused bias + GELU, depthwise convolution, diffusion timestep embedding and rotary embedding. Consult each implementation for its device-specific path. |
+| GPU measurements | [Benchmark harness](kernelopt/benchmark.py) reports median and p95 latency. The [checked-in catalogue](results/catalogue.jsonl) records that the initial run had no CUDA device; it contains no measured speedup. |
+| Next steps | [Roadmap](ROADMAP.md) and [historical project status](PROJECT_STATUS.md) distinguish completed work from proposed foundations, recipes and case studies. |
 
-See [docs/REFERENCES.md](./docs/REFERENCES.md) for full literature summary and citations.
+## Contributing
+
+Include a reference operation, correctness checks on awkward as well as aligned shapes, and the raw benchmark output for any performance claim. Record the GPU, driver, CUDA version, input size and dtype, and git revision so the number can be reproduced. See [contributor guidelines](CONTRIBUTING.md), [optimization principles](docs/optimization-principles.md), and [references](docs/REFERENCES.md).
+
+[MIT license](LICENSE).
