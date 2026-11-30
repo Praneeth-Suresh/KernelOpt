@@ -3,3 +3,6 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 results/run-*.jsonl
+smoke/
+candidate*.json
+candidate.md

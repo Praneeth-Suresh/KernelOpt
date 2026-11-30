@@ -1,174 +1,165 @@
 # KernelOpt
 
-KernelOpt is a small, reproducible **GPU inference regression checker for PyTorch
-teams**. It is for an ML infrastructure engineer changing a kernel, PyTorch
-version, or compiler setting who needs to know whether latency regressed on the
-same NVIDIA GPU and software stack.
+[![CI](https://github.com/Praneeth-Suresh/KernelOpt/actions/workflows/ci.yml/badge.svg)](https://github.com/Praneeth-Suresh/KernelOpt/actions/workflows/ci.yml)
 
-The checker runs representative inputs through a PyTorch reference and the
-KernelOpt implementation, validates the outputs, measures synchronized
-steady-state latency, records environment metadata, and compares the result with
-a saved baseline. A correctness failure or a latency increase above the
-configured threshold returns a nonzero exit status for CI.
+KernelOpt is a small, reproducible **GPU inference latency regression checker for
+PyTorch teams**. It is for an ML infrastructure engineer who changes a kernel, a
+PyTorch/Triton version, or a compiler setting and needs to know, in CI, whether
+latency regressed on the same NVIDIA GPU and software stack.
+
+For each case it:
+
+1. builds deterministic, representative inference inputs;
+2. checks the KernelOpt implementation against a PyTorch reference with
+   dtype-aware tolerances;
+3. measures steady-state latency (CUDA events on GPU), keeping the raw samples;
+4. records the environment (GPU, driver, CUDA, Torch, Triton, Python, git revision);
+5. compares with a saved baseline using a **noise-aware gate**: a case only fails
+   when its median slowed past the threshold *and* a bootstrap confidence interval
+   says the slowdown is real.
+
+The result is a terminal summary, JSON reports, a Markdown table (posted to the
+GitHub Actions job summary automatically), and an exit code for CI.
+
+```text
+## KernelOpt regression check: ❌ FAIL
+
+|    | Case               | Baseline (µs) | Current (µs) | Change   | CI               | Verdict      |
+| 🔺 | `rms_norm`         |  8.41         |  9.62        | +14.39%  | [+11.2%, +17.0%] | regression   |
+| 〰️ | `rotary_embedding` | 21.30         | 22.71        |  +6.62%  | [-1.9%, +12.4%]  | within-noise |
+| 🚀 | `row_softmax`      | 40.12         | 31.05        | -22.61%  | [-24.0%, -20.9%] | improvement  |
+```
+
+<sub>Illustrative output only. Numbers are not measurements, see [Evidence](#evidence-and-limitations).</sub>
 
 ## Quick start
 
-Install the package and development dependencies:
-
 ```bash
-python -m venv .venv
-.venv/bin/pip install -e '.[dev]'
+python -m venv .venv && source .venv/bin/activate
+pip install -e '.[dev]'          # add ,gpu for Triton on an NVIDIA machine
+kernelopt list                   # show available regression cases
 ```
 
-Run the CPU-verifiable workflow (useful for checking the harness and comparison
-logic):
+Check the harness on CPU. This exercises correctness and comparison logic but does
+not measure GPU kernels:
 
 ```bash
-.venv/bin/python -m kernelopt.regression baseline \
-  --device cpu --warmup 5 --repeats 20 --output baseline.json
-.venv/bin/python -m kernelopt.regression compare \
-  --device cpu --baseline baseline.json --warmup 5 --repeats 20 \
-  --threshold-percent 5 --output current.json
+kernelopt baseline --device cpu --warmup 5 --repeats 30 --output baseline.json
+kernelopt compare  --device cpu --warmup 5 --repeats 30 --baseline baseline.json \
+                   --output current.json --markdown current.md
 ```
 
-For an NVIDIA runner, install the CUDA-compatible PyTorch build and optional
-Triton dependency (`pip install -e '.[dev,gpu]'`), then replace `--device cpu`
-with `--device cuda`. The compare command writes the new run to `current.json`
-and its comparison to `current.comparison.json`.
+On an NVIDIA machine (`pip install -e '.[dev,gpu]'`), use `--device cuda` (the
+default) and the default `--warmup 25 --repeats 100`.
 
-## Supported regression scope
+`python -m kernelopt.regression ...` works in place of the `kernelopt` script.
 
-The initial suite intentionally contains two representative transformer
-inference operations:
+## Regression cases
 
-| Case | Input shape | Why it is representative |
-| --- | --- | --- |
-| RMSNorm | `[128, 1024]` | Batch of hidden-state rows and an affine weight |
-| Rotary embedding | `[2, 512, 16, 64]` | Batch, sequence, attention heads, and head dimension |
+| Case | Input | Default suite |
+| --- | --- | :---: |
+| `rms_norm` | `[128, 1024]` hidden-state rows + affine weight | ✔ |
+| `rotary_embedding` | `[batch 2, seq 512, heads 16, head_dim 64]` | ✔ |
+| `vector_add` | two 1M-element vectors | |
+| `row_softmax` | `[4096, 1024]` attention-score rows | |
+| `fused_bias_gelu` | `[512, 4096]` MLP activation + bias | |
+| `cnn_depthwise` | NHWC `[8, 56, 56, 64]`, 3×3 depthwise + ReLU | |
+| `diffusion_embedding` | 256 timesteps × 320-dim sinusoidal embedding | |
 
-These are fixed, documented smoke shapes rather than a claim to cover every
-model. The implementations are `kernelopt.kernels.rms_norm.rms_norm` and
-`kernelopt.kernels.rope.rotary_embedding`; on CUDA they use Triton, while CPU
-uses the PyTorch reference fallback. Other kernels in the catalogue are
-implemented and tested, but are not yet part of this regression contract.
+Select cases with `--cases rms_norm row_softmax` or `--cases all`. Inputs are
+seeded per case, so selecting a subset never changes another case's tensors. GPU
+runs use `float16` (`diffusion_embedding` produces `float32`), and CPU runs use
+`float32`. On CUDA the implementations are Triton kernels. On CPU they fall back to
+the PyTorch reference.
 
-Each run uses a deterministic seed, warmup iterations, synchronized timing,
-repeated samples, and mean/median/p95/min/max latency. Correctness compares the
-implementation with the PyTorch reference using dtype-aware tolerances. A
-baseline and current run must have the same device identity, CUDA/driver/Torch/
-Python metadata, cases, shapes, and dtypes. Git revision is recorded as
-evidence but is deliberately not a compatibility key because the code revision
-is what the experiment is changing.
+These are fixed smoke shapes, not a claim to cover every model.
 
-## Baselines and CI
+## How the gate decides
 
-Save a baseline on the exact self-hosted GPU/software environment used by CI:
+For each case, `compare` computes the percent change in median latency and a
+deterministic bootstrap confidence interval (95% by default) for that change from
+the raw samples of both runs:
+
+| Verdict | Condition | Fails CI |
+| --- | --- | :---: |
+| `incorrect` | output differs from the reference beyond tolerance, or is non-finite | ✔ |
+| `regression` | change > threshold **and** CI lower bound > 0 | ✔ |
+| `within-noise` | change > threshold but the CI includes 0 | |
+| `improvement` | change < −threshold and CI upper bound < 0 | |
+| `unchanged` | otherwise | |
+
+Use `--no-significance` to fail on any median increase past the threshold, and
+`--confidence 0.99` for a stricter interval. Each run also reports a robust noise
+estimate (median absolute deviation as a percentage of the median). If the noise
+is close to your threshold, raise `--repeats`, lock GPU clocks, or isolate the
+runner before trusting the gate.
+
+A baseline and candidate must match on schema version, device identity, CUDA,
+driver, Torch, Triton and Python versions, and on cases, shapes, dtypes, warmup,
+repeats and seed. Otherwise `compare` exits `2` and names the field that differs.
+The git revision is recorded but deliberately not a compatibility key, because the
+code is what the experiment changes.
+
+**Exit codes:** `0` pass · `1` correctness or latency gate failed · `2` invalid
+invocation or incompatible reports.
+
+### Comparing saved runs
+
+`--current candidate.json` compares two existing reports without measuring
+anything. This is useful for re-gating archived CI artifacts or trying out
+thresholds:
 
 ```bash
-python -m kernelopt.regression baseline \
-  --device cuda --warmup 25 --repeats 100 --output baseline.json
+kernelopt compare --baseline baseline.json --current candidate.json --threshold-percent 3
 ```
 
-Compare a candidate:
+## CI
 
-```bash
-python -m kernelopt.regression compare \
-  --device cuda --baseline baseline.json --threshold-percent 5 \
-  --warmup 25 --repeats 100 --output candidate.json
-```
+* [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs lint, unit tests
+  and a CPU CLI smoke test on Python 3.10–3.12.
+* [`.github/workflows/gpu-regression.example.yml`](.github/workflows/gpu-regression.example.yml)
+  is an adaptable self-hosted GPU job. It optionally locks clocks, runs the gate,
+  posts the Markdown table to the job summary, and uploads the reports. It expects
+  a baseline produced on the same runner class. It never invents one.
 
-The command prints a human-readable summary and returns `0` only when every
-case is correct and no median latency increase exceeds the threshold. It returns
-`1` for a failed correctness or performance gate and `2` for an invalid or
-incompatible invocation.
+## Learning material
 
-An adaptable self-hosted GPU workflow is in
-`.github/workflows/gpu-regression.example.yml`. It expects a baseline artifact
-or a checked-in baseline produced on the same runner class; it does not invent a
-baseline in CI.
+The repository started as explanation-first kernel material, and that material
+is still here:
 
-## What is implemented vs planned
+* [Vector addition worked example](basics/vector_add/README.md): scalar vs
+  vectorized CUDA kernels, coalescing, tail handling, reference tests and a
+  profiling driver ([memory-mapping notes](docs/vector-add.md)).
+* Per-kernel notes in [`docs/`](docs/), including
+  [optimization principles](docs/optimization-principles.md) and
+  [references](docs/REFERENCES.md).
+* Triton implementations in [`kernelopt/kernels/`](kernelopt/kernels/).
 
-Implemented in this repository:
-
-* Python/Torch implementations and CPU reference fallbacks for the kernel
-  catalogue in `kernelopt/kernels/`.
-* Correctness tests in `tests/test_kernels.py`.
-* The RMSNorm/RoPE regression runner in `kernelopt/regression.py`.
-* JSON reports, human-readable output, environment compatibility checks, and
-  regression exit codes.
-
-The old roadmap and educational documents describe possible future work. The
-large `basics/`, recipes, autotuning, Nsight analysis, and end-to-end model
-benchmark trees described there are not a complete implemented product in this
-checkout. In particular, isolated kernel measurements are not evidence of a
-full-model latency improvement; KernelOpt does not currently measure a complete
-model.
+[`ROADMAP.md`](ROADMAP.md) and [`PROJECT_STATUS.md`](PROJECT_STATUS.md) are
+historical planning documents. The recipe, autotuning, Nsight-analysis and
+end-to-end model trees they describe are **not** implemented in this checkout.
 
 ## Evidence and limitations
 
-Run the CPU test suite:
+* CPU tests validate reference behaviour, report generation, the statistics, the
+  comparison logic and failure handling. They cannot show CUDA kernel performance.
+* No GPU measurement has been checked into this repository, and no GPU speedup is
+  claimed. [`results/catalogue.jsonl`](results/catalogue.jsonl) records that the
+  initial run had no CUDA device.
+* Results depend on GPU clocks, load, driver, PyTorch, Triton and compiler
+  settings, which is why baselines must come from the same environment.
+* The suite measures isolated operation latency only. It does not measure
+  end-to-end model latency, multi-GPU behaviour, or portability to AMD/Intel GPUs.
 
-```bash
-python -m pytest
-```
+## Contributing
 
-GPU validation requires an NVIDIA GPU, a CUDA-enabled PyTorch installation, and
-Triton. CPU tests validate reference behavior, report generation, comparison
-logic, and failure handling, but cannot prove CUDA kernel performance. Results
-are sensitive to GPU clocks, load, driver, PyTorch, Triton, and compiler
-settings, which is why baselines must come from the same environment. The
-current suite reports operation latency only; it does not claim end-to-end
-model speedups, multi-GPU behavior, or performance portability to AMD/Intel.
-
-Validation performed for this workflow:
-
-```text
-/usr/bin/python3.12 -m pytest -q
-13 passed
-/usr/bin/python3.12 -m kernelopt.regression baseline --device cpu --warmup 1 --repeats 2 --output /tmp/kernelopt-baseline.json
-completed; RMSNorm and RoPE correctness PASS
-/usr/bin/python3.12 -m kernelopt.regression compare --device cpu --baseline /tmp/kernelopt-baseline.json --warmup 1 --repeats 2 --threshold-percent 5 --output /tmp/kernelopt-current.json
-exit 1; the intentionally fresh CPU run exceeded 5% for both cases
-```
-
-The installed Torch runtime reported `cuda_available=False`, so no GPU example
-was run and no GPU speedup is claimed. The CPU timing result above is only a
-harness smoke test; use a stable, same-hardware GPU baseline for performance
-decisions.
+To add a regression case, register a builder in
+[`kernelopt/cases.py`](kernelopt/cases.py) that returns the reference and
+implementation callables. The registry test then checks it automatically. Any
+performance claim must include raw benchmark output with the GPU, driver, CUDA
+version, input size, dtype and git revision. See
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
 MIT. See [LICENSE](LICENSE).
-# KernelOpt
-
-Learn how to map simple tensor operations onto a GPU, starting with [vector addition](basics/vector_add/README.md). The worked example compares scalar and vectorized CUDA kernels, explains coalescing and tail handling, and includes reference tests and a benchmark driver.
-
-## Start with vector addition
-
-1. Read the [worked example](basics/vector_add/README.md) and the [short explanation of the memory mapping](docs/vector-add.md).
-2. On Python 3.10 or newer, run the reference checks. A GPU is not required:
-
-   ```bash
-   python -m venv .venv
-   source .venv/bin/activate
-   python -m pip install -e '.[dev]'
-   python -m pytest tests/
-   ```
-
-3. On a CUDA-capable NVIDIA GPU with the matching toolkit, NVCC and CMake, follow the [vector-add benchmarking and profiling instructions](basics/vector_add/README.md#measure-on-your-gpu). The CPU checks are correctness checks, not GPU timing results.
-
-## What is implemented
-
-| Area | Where to start |
-| --- | --- |
-| Worked CUDA example | [Vector addition](basics/vector_add/) includes the kernel, build files, reference tests and profiling driver. |
-| Python examples | [Kernel implementations](kernelopt/kernels/) include vector-add, row softmax, RMS norm, fused bias + GELU, depthwise convolution, diffusion timestep embedding and rotary embedding. Consult each implementation for its device-specific path. |
-| GPU measurements | [Benchmark harness](kernelopt/benchmark.py) reports median and p95 latency. The [checked-in catalogue](results/catalogue.jsonl) records that the initial run had no CUDA device; it contains no measured speedup. |
-| Next steps | [Roadmap](ROADMAP.md) and [historical project status](PROJECT_STATUS.md) distinguish completed work from proposed foundations, recipes and case studies. |
-
-## Contributing
-
-Include a reference operation, correctness checks on awkward as well as aligned shapes, and the raw benchmark output for any performance claim. Record the GPU, driver, CUDA version, input size and dtype, and git revision so the number can be reproduced. See [contributor guidelines](CONTRIBUTING.md), [optimization principles](docs/optimization-principles.md), and [references](docs/REFERENCES.md).
-
-[MIT license](LICENSE).

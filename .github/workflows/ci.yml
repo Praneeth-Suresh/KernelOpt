@@ -1,70 +1,46 @@
-name: CI - Correctness & Compilation Tests
+name: CI
 
 on:
   push:
-    branches: [ master, main, dev ]
+    branches: [master, main, dev]
   pull_request:
-    branches: [ master, main, dev ]
+    branches: [master, main, dev]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  cpu-tests:
+  test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ['3.10', '3.11']
-    
+        python-version: ["3.10", "3.11", "3.12"]
     steps:
-    - uses: actions/checkout@v3
-    
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v4
-      with:
-        python-version: ${{ matrix.python-version }}
-    
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -e '.[dev]'
-    
-    - name: Run CPU reference tests (no GPU)
-      run: |
-        python -m pytest tests/ -v --tb=short -k "not cuda" --no-header
-    
-    - name: Smoke-test the package import
-      run: python -c "import kernelopt"
+      - uses: actions/checkout@v4
 
-  lint:
-    runs-on: ubuntu-latest
-    
-    steps:
-    - uses: actions/checkout@v3
-    
-    - name: Set up Python
-      uses: actions/setup-python@v4
-      with:
-        python-version: '3.10'
-    
-    - name: Install linting tools
-      run: |
-        python -m pip install --upgrade pip
-        pip install flake8 black
-    
-    - name: Lint with flake8
-      run: |
-        # E501: line too long (handled by black)
-        # W503: line break before binary operator
-        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics || true
-    
-    - name: Check formatting with black
-      run: |
-        black --check . --diff || true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
 
-  # GPU tests would run here if self-hosted runner is available
-  # gpu-tests:
-  #   runs-on: [self-hosted, gpu, cuda]
-  #   steps:
-  #   - uses: actions/checkout@v3
-  #   - name: Run GPU-accelerated tests
-  #     run: |
-  #       python -m pytest tests/ -v -k "cuda" --tb=short
+      - name: Install (CPU-only PyTorch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e '.[dev]'
 
+      - name: Lint
+        run: ruff check .
+
+      - name: Unit tests
+        run: pytest -v --tb=short
+
+      - name: CLI smoke test (CPU harness only, not a performance gate)
+        run: |
+          kernelopt list
+          kernelopt baseline --device cpu --cases all --warmup 2 --repeats 10 \
+            --output smoke/baseline.json --markdown smoke/baseline.md
+          kernelopt compare --baseline smoke/baseline.json --current smoke/baseline.json \
+            --markdown smoke/comparison.md

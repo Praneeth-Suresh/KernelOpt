@@ -4,15 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kernelopt"
-version = "0.1.0"
-description = "Explanation-first optimized GPU kernels with reproducible evidence"
+version = "0.2.0"
+description = "Noise-aware GPU inference latency regression checks for PyTorch kernels"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {file = "LICENSE"}
 dependencies = ["torch>=2.1"]
 
+[project.scripts]
+kernelopt = "kernelopt.regression:main"
+
 [project.optional-dependencies]
-dev = ["pytest>=7"]
+dev = ["pytest>=7", "ruff>=0.4"]
 gpu = ["triton>=2.1"]
 
 [tool.pytest.ini_options]
@@ -21,3 +24,10 @@ addopts = "-q"
 
 [tool.setuptools.packages.find]
 include = ["kernelopt*"]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["basics"]
+
+[tool.ruff.lint]
+select = ["E9", "F"]

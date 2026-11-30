@@ -6,7 +6,6 @@ import argparse
 import json
 import platform
 import subprocess
-import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path

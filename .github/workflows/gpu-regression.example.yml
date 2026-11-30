@@ -1,27 +1,44 @@
 # Copy/adapt this example for a self-hosted NVIDIA runner. Keep baseline.json
-# generated on the same GPU model and software image used by this job.
+# generated on the same GPU model and software image used by this job
+# (`kernelopt baseline --device cuda --output baseline.json`). The comparison
+# table is posted to the job summary automatically via GITHUB_STEP_SUMMARY.
 name: GPU inference regression (example)
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths: ["kernelopt/**"]
 
 jobs:
   regression:
     runs-on: [self-hosted, linux, x64, gpu]
     steps:
       - uses: actions/checkout@v4
+
       - name: Install KernelOpt
         run: python -m pip install -e '.[dev,gpu]'
+
+      - name: Lock GPU clocks (optional, reduces noise; needs permissions)
+        continue-on-error: true
+        run: sudo nvidia-smi --lock-gpu-clocks=tdp,tdp
+
       - name: Compare inference latency
         run: |
-          python -m kernelopt.regression compare \
+          kernelopt compare \
             --device cuda \
             --baseline baseline.json \
             --threshold-percent 5 \
             --warmup 25 \
             --repeats 100 \
-            --output candidate.json
-      - name: Upload JSON reports
+            --output candidate.json \
+            --markdown candidate.md
+
+      - name: Reset GPU clocks
+        if: always()
+        continue-on-error: true
+        run: sudo nvidia-smi --reset-gpu-clocks
+
+      - name: Upload reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -29,3 +46,4 @@ jobs:
           path: |
             candidate.json
             candidate.comparison.json
+            candidate.md
