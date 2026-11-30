@@ -1,0 +1,31 @@
+# Copy/adapt this example for a self-hosted NVIDIA runner. Keep baseline.json
+# generated on the same GPU model and software image used by this job.
+name: GPU inference regression (example)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  regression:
+    runs-on: [self-hosted, linux, x64, gpu]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install KernelOpt
+        run: python -m pip install -e '.[dev,gpu]'
+      - name: Compare inference latency
+        run: |
+          python -m kernelopt.regression compare \
+            --device cuda \
+            --baseline baseline.json \
+            --threshold-percent 5 \
+            --warmup 25 \
+            --repeats 100 \
+            --output candidate.json
+      - name: Upload JSON reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernelopt-regression
+          path: |
+            candidate.json
+            candidate.comparison.json
